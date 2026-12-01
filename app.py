@@ -119,10 +119,16 @@ def load_history_from_csv(country, month_labels, csv_path=CLEAN_DATA_FILE):
     return history
 
 
-def read_non_negative_count(month_label):
+def read_non_negative_count(month_label, country=None, allow_skip=False):
     """사용자가 입력한 월간 관광객 수가 0 이상의 정수인지 확인합니다."""
     while True:
-        value = input(f"{month_label} 실제 관광객 수: ").strip()
+        country_label = f"{country} " if country else ""
+        skip_label = " (건너뛰려면 Enter)" if allow_skip else ""
+        value = input(
+            f"{month_label} {country_label}실제 관광객 수{skip_label}: "
+        ).strip()
+        if not value and allow_skip:
+            return None
         try:
             count = float(value)
         except ValueError:
@@ -139,8 +145,19 @@ def read_non_negative_count(month_label):
         return int(count)
 
 
-def collect_history(country, month_labels, csv_path=CLEAN_DATA_FILE):
+def collect_history(
+    country,
+    month_labels,
+    csv_path=CLEAN_DATA_FILE,
+    allow_skip=False,
+):
     """CSV 자료를 먼저 찾고, 부족하면 12개월 실제값을 직접 입력받습니다."""
+    csv_path = Path(csv_path)
+    if not csv_path.is_file():
+        missing_reason = "관광객 CSV 파일이 없습니다."
+    else:
+        missing_reason = "CSV에 필요한 12개월 실제 자료가 충분하지 않습니다."
+
     try:
         history = load_history_from_csv(country, month_labels, csv_path)
     except (pd.errors.ParserError, UnicodeDecodeError, ValueError) as error:
@@ -151,12 +168,24 @@ def collect_history(country, month_labels, csv_path=CLEAN_DATA_FILE):
         print("CSV에서 직전 12개월의 실제 관광객 수를 불러왔습니다.")
         return history
 
+    print(missing_reason)
     print("직전 12개월의 자료가 모두 없어 직접 입력이 필요합니다.")
     print("각 월의 실제 관광객 수를 오래된 달부터 입력해 주세요.")
-    return [
-        read_non_negative_count(month_label)
-        for month_label in month_labels
-    ]
+    if allow_skip:
+        print("입력을 생략하려면 아무 월에서나 Enter를 누르세요.")
+
+    history = []
+    for month_label in month_labels:
+        count = read_non_negative_count(
+            month_label,
+            country=country,
+            allow_skip=allow_skip,
+        )
+        if count is None:
+            print(f"{country}: 수동 입력이 완료되지 않아 비교에서 제외합니다.")
+            return None
+        history.append(count)
+    return history
 
 
 def build_feature_row(country, year, month, history):
@@ -271,6 +300,82 @@ def run_prediction(model, metadata, csv_path=CLEAN_DATA_FILE):
     print("직전 월의 실제 관광객 통계가 발표된 이후 사용하는 예측입니다.")
 
 
+def compare_country_demand(model, year, month, csv_path=CLEAN_DATA_FILE):
+    """같은 예측 월에 대한 10개 국가의 예상 관광객 수를 비교합니다."""
+    month_labels = get_previous_month_labels(year, month)
+    predictions = []
+    excluded = []
+
+    for country in SUPPORTED_COUNTRIES:
+        print(f"\n{country} 자료를 확인합니다.")
+        history = collect_history(
+            country,
+            month_labels,
+            csv_path=csv_path,
+            allow_skip=True,
+        )
+        if history is None:
+            csv_path_exists = Path(csv_path).is_file()
+            if csv_path_exists:
+                reason = "CSV 자료 부족, 수동 입력 미완료"
+            else:
+                reason = "CSV 파일 없음, 수동 입력 미완료"
+            excluded.append({"국적": country, "제외 사유": reason})
+            continue
+
+        prediction = predict_tourist_count(
+            model,
+            country,
+            year,
+            month,
+            history,
+        )
+        predictions.append(
+            {
+                "국적": country,
+                "예상 관광객 수": prediction,
+            }
+        )
+
+    predictions.sort(key=lambda result: result["예상 관광객 수"], reverse=True)
+    return predictions, excluded
+
+
+def run_country_comparison(model, csv_path=CLEAN_DATA_FILE):
+    """기능 B: 같은 연월의 국가별 관광 수요 예측을 출력합니다."""
+    year = read_year()
+    month = read_month()
+    predictions, excluded = compare_country_demand(
+        model,
+        year,
+        month,
+        csv_path,
+    )
+
+    print(f"\n{year}년 {month}월 국가별 예상 관광객 수")
+    if predictions:
+        total_prediction = sum(
+            result["예상 관광객 수"] for result in predictions
+        )
+        for rank, result in enumerate(predictions, start=1):
+            print(
+                f"{rank:>2}. {result['국적']}: "
+                f"{round(result['예상 관광객 수']):,}명"
+            )
+        print(f"\n비교 대상 예상 관광객 수 합계: {round(total_prediction):,}명")
+        print(f"가장 많을 것으로 예상되는 국가: {predictions[0]['국적']}")
+    else:
+        print("예측에 필요한 과거 자료가 없어 비교할 국가가 없습니다.")
+
+    if excluded:
+        print("\n비교에서 제외한 국가 및 사유:")
+        for result in excluded:
+            print(f"- {result['국적']}: {result['제외 사유']}")
+
+    print("예측 결과가 실제 관광객 수를 보장하지 않습니다.")
+    print("직전 월의 실제 관광객 통계가 발표된 이후 사용하는 예측입니다.")
+
+
 def main():
     try:
         model, metadata = load_model_and_metadata()
@@ -284,16 +389,19 @@ def main():
     while True:
         print("\n국적별 방한 외국인 관광객 수 예측 프로그램")
         print("1. 국적별 방한 관광객 수 예측")
-        print("2. 프로그램 종료")
+        print("2. 국가별 관광 수요 비교")
+        print("3. 프로그램 종료")
         choice = input("메뉴를 선택하세요: ").strip()
 
         if choice == "1":
             run_prediction(model, metadata)
         elif choice == "2":
+            run_country_comparison(model)
+        elif choice == "3":
             print("프로그램을 종료합니다.")
             return
         else:
-            print("메뉴 번호 1 또는 2를 입력해 주세요.")
+            print("메뉴 번호 1, 2 또는 3을 입력해 주세요.")
 
 
 if __name__ == "__main__":
