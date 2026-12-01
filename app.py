@@ -11,6 +11,7 @@ BASE_DIR = Path(__file__).resolve().parent
 MODEL_FILE = BASE_DIR / "models" / "final_model.joblib"
 METADATA_FILE = BASE_DIR / "models" / "model_metadata.json"
 UPDATED_DATA_FILE = BASE_DIR / "tourism_updated.csv"
+FORECAST_HISTORY_FILE = BASE_DIR / "forecast_history.csv"
 CLEAN_DATA_FILE = BASE_DIR / "tourism_clean.csv"
 
 # 메뉴에 표시할 지원 국가 및 지역의 순서입니다.
@@ -91,16 +92,21 @@ def get_month_labels_ending(year, month, count):
     return labels
 
 
-def find_actual_data_file(csv_path=None):
-    """최신 통합 CSV를 우선하고, 없으면 기존 CSV를 선택합니다."""
+def find_actual_data_files(csv_path=None):
+    """사용 가능한 CSV 경로를 실제 데이터 최신순으로 반환합니다."""
     if csv_path is not None:
         path = Path(csv_path)
-        return path if path.is_file() else None
+        return [path] if path.is_file() else []
 
-    for path in (UPDATED_DATA_FILE, CLEAN_DATA_FILE):
-        if path.is_file():
-            return path
-    return None
+    return [
+        path
+        for path in (
+            UPDATED_DATA_FILE,
+            FORECAST_HISTORY_FILE,
+            CLEAN_DATA_FILE,
+        )
+        if path.is_file()
+    ]
 
 
 def load_forecast_history_from_csv(country, target_label, csv_path):
@@ -208,9 +214,9 @@ def collect_history(
 ):
     """예측월 이전의 실제 이력을 CSV 또는 사용자 입력으로 구성합니다."""
     target_label = f"{target_year:04d}-{target_month:02d}"
-    source_path = find_actual_data_file(csv_path)
+    source_paths = find_actual_data_files(csv_path)
 
-    if source_path is not None:
+    for source_path in source_paths:
         try:
             history = load_forecast_history_from_csv(
                 country,
@@ -234,11 +240,14 @@ def collect_history(
             return history
 
         print(
-            f"{source_path.name}에서 {country}의 "
-            f"{target_label} 이전 연속 12개월 자료를 찾지 못했습니다."
+            f"{source_path.name}: {country}의 {target_label} 이전 "
+            "연속 12개월 실제 자료가 없어 다음 파일을 확인합니다."
         )
-    else:
-        print("tourism_updated.csv와 tourism_clean.csv를 찾을 수 없습니다.")
+    if not source_paths:
+        print(
+            "tourism_updated.csv, forecast_history.csv, "
+            "tourism_clean.csv를 찾을 수 없습니다."
+        )
 
     print("마지막 실제 통계 월과 그때까지 연속된 12개월의 자료가 필요합니다.")
     if allow_skip:
@@ -563,8 +572,7 @@ def compare_country_demand(model, year, month, csv_path=None):
             allow_skip=True,
         )
         if forecast is None:
-            source_path = find_actual_data_file(csv_path)
-            if source_path is not None:
+            if find_actual_data_files(csv_path):
                 reason = "연속 12개월 자료 부족, 수동 입력 생략"
             else:
                 reason = "CSV 파일 없음, 수동 입력 생략"

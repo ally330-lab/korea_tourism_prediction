@@ -1,0 +1,12 @@
+numpy==2.5.5
+pandas==3.1.1
+matplotlib==3.11.2
+seaborn==0.13.2
+
+# 저장된 final_model.joblib의 scikit-learn 호환성을 위해 버전을 고정합니다.
+scikit-learn==1.9.1
+joblib==1.6.0
+
+# .xls 및 .xlsx 원본 통계 파일을 읽는 데 사용합니다.
+xlrd==2.0.2
+openpyxl==3.1.5
