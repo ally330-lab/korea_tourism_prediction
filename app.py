@@ -10,6 +10,7 @@ import pandas as pd
 BASE_DIR = Path(__file__).resolve().parent
 MODEL_FILE = BASE_DIR / "models" / "final_model.joblib"
 METADATA_FILE = BASE_DIR / "models" / "model_metadata.json"
+UPDATED_DATA_FILE = BASE_DIR / "tourism_updated.csv"
 CLEAN_DATA_FILE = BASE_DIR / "tourism_clean.csv"
 
 # 메뉴에 표시할 지원 국가 및 지역의 순서입니다.
@@ -63,23 +64,47 @@ def get_previous_month_labels(year, month):
     if not 1 <= month <= 12:
         raise ValueError("월은 1부터 12 사이여야 합니다.")
 
-    target_month_index = year * 12 + month - 1
+    previous_month_index = year * 12 + month - 2
+    previous_year, zero_based_month = divmod(previous_month_index, 12)
+    return get_month_labels_ending(
+        previous_year,
+        zero_based_month + 1,
+        12,
+    )
+
+
+def get_month_labels_ending(year, month, count):
+    """주어진 마지막 달을 포함해 연속된 월 이름을 오래된 순서로 만듭니다."""
+    if not 1 <= year <= 9999:
+        raise ValueError("연도는 1부터 9999 사이여야 합니다.")
+    if not 1 <= month <= 12:
+        raise ValueError("월은 1부터 12 사이여야 합니다.")
+
+    ending_month_index = year * 12 + month - 1
     labels = []
-    for months_ago in range(12, 0, -1):
-        previous_month_index = target_month_index - months_ago
-        previous_year, zero_based_month = divmod(previous_month_index, 12)
-        if previous_year < 1:
+    for months_before in range(count - 1, -1, -1):
+        month_index = ending_month_index - months_before
+        label_year, zero_based_month = divmod(month_index, 12)
+        if label_year < 1:
             raise ValueError("예측 대상 월의 이전 12개월을 계산할 수 없습니다.")
-        labels.append(f"{previous_year:04d}-{zero_based_month + 1:02d}")
+        labels.append(f"{label_year:04d}-{zero_based_month + 1:02d}")
     return labels
 
 
-def load_history_from_csv(country, month_labels, csv_path=CLEAN_DATA_FILE):
-    """CSV에 예측 대상 이전 12개월의 실제 자료가 모두 있으면 반환합니다."""
-    csv_path = Path(csv_path)
-    if not csv_path.is_file():
-        return None
+def find_actual_data_file(csv_path=None):
+    """최신 통합 CSV를 우선하고, 없으면 기존 CSV를 선택합니다."""
+    if csv_path is not None:
+        path = Path(csv_path)
+        return path if path.is_file() else None
 
+    for path in (UPDATED_DATA_FILE, CLEAN_DATA_FILE):
+        if path.is_file():
+            return path
+    return None
+
+
+def load_forecast_history_from_csv(country, target_label, csv_path):
+    """예측 대상 월보다 이전인 자료만 사용해 마지막 연속 12개월을 읽습니다."""
     data = pd.read_csv(csv_path, parse_dates=["날짜"])
     required_columns = {"국적", "날짜", "관광객수"}
     if not required_columns.issubset(data.columns):
@@ -87,36 +112,65 @@ def load_history_from_csv(country, month_labels, csv_path=CLEAN_DATA_FILE):
     if not pd.api.types.is_datetime64_any_dtype(data["날짜"]):
         raise ValueError("관광객 CSV의 날짜 열을 날짜로 읽을 수 없습니다.")
 
-    data = data.loc[data["국적"] == country, ["날짜", "관광객수"]].copy()
-    data["연월"] = data["날짜"].dt.strftime("%Y-%m")
-    data = data.loc[data["연월"].isin(month_labels)]
+    country_data = data.loc[
+        data["국적"] == country, ["날짜", "관광객수"]
+    ].copy()
+    country_data["연월"] = country_data["날짜"].dt.strftime("%Y-%m")
 
-    # 월별 자료가 빠졌거나 같은 달에 여러 행이 있으면 자동 사용하지 않습니다.
-    if len(data) != 12 or data["연월"].duplicated().any():
+    # 과거 시점을 예측할 때 대상 월이나 그 이후의 실제 자료를 차단합니다.
+    country_data = country_data.loc[
+        country_data["연월"].notna()
+        & (country_data["연월"] < target_label)
+    ].copy()
+    if country_data.empty:
         return None
 
-    counts_by_month = data.set_index("연월")["관광객수"]
-    if set(counts_by_month.index) != set(month_labels):
+    latest_actual_label = country_data["연월"].max()
+    if country_data["연월"].duplicated().any():
         return None
 
-    counts = pd.to_numeric(
-        counts_by_month.reindex(month_labels),
+    latest_year, latest_month = map(int, latest_actual_label.split("-"))
+    history_labels = get_month_labels_ending(
+        latest_year,
+        latest_month,
+        12,
+    )
+    history_data = country_data.loc[
+        country_data["연월"].isin(history_labels)
+    ].copy()
+    if (
+        len(history_data) != 12
+        or set(history_data["연월"]) != set(history_labels)
+    ):
+        return None
+
+    values_by_month = history_data.set_index("연월")["관광객수"]
+    values = pd.to_numeric(
+        values_by_month.reindex(history_labels),
         errors="coerce",
     )
-    if counts.isna().any():
+    if values.isna().any():
         return None
 
+    actual_values = {}
     history = []
-    for count in counts.tolist():
-        numeric_count = float(count)
+    for month_label, value in values.items():
+        count = float(value)
         if (
-            not math.isfinite(numeric_count)
-            or numeric_count < 0
-            or not numeric_count.is_integer()
+            not math.isfinite(count)
+            or count < 0
+            or not count.is_integer()
         ):
             return None
-        history.append(int(numeric_count))
-    return history
+        actual_values[month_label] = count
+        history.append(count)
+
+    return {
+        "history": history,
+        "last_actual_month": latest_actual_label,
+        "actual_values": actual_values,
+        "source": Path(csv_path).name,
+    }
 
 
 def read_non_negative_count(month_label, country=None, allow_skip=False):
@@ -147,35 +201,95 @@ def read_non_negative_count(month_label, country=None, allow_skip=False):
 
 def collect_history(
     country,
-    month_labels,
-    csv_path=CLEAN_DATA_FILE,
+    target_year,
+    target_month,
+    csv_path=None,
     allow_skip=False,
 ):
-    """CSV 자료를 먼저 찾고, 부족하면 12개월 실제값을 직접 입력받습니다."""
-    csv_path = Path(csv_path)
-    if not csv_path.is_file():
-        missing_reason = "관광객 CSV 파일이 없습니다."
+    """예측월 이전의 실제 이력을 CSV 또는 사용자 입력으로 구성합니다."""
+    target_label = f"{target_year:04d}-{target_month:02d}"
+    source_path = find_actual_data_file(csv_path)
+
+    if source_path is not None:
+        try:
+            history = load_forecast_history_from_csv(
+                country,
+                target_label,
+                source_path,
+            )
+        except (
+            OSError,
+            pd.errors.ParserError,
+            UnicodeDecodeError,
+            ValueError,
+        ) as error:
+            print(f"CSV 자료를 사용할 수 없습니다: {error}")
+            history = None
+
+        if history is not None:
+            print(
+                f"{country}: {history['source']}에서 "
+                f"{history['last_actual_month']}까지의 실제 자료를 사용합니다."
+            )
+            return history
+
+        print(
+            f"{source_path.name}에서 {country}의 "
+            f"{target_label} 이전 연속 12개월 자료를 찾지 못했습니다."
+        )
     else:
-        missing_reason = "CSV에 필요한 12개월 실제 자료가 충분하지 않습니다."
+        print("tourism_updated.csv와 tourism_clean.csv를 찾을 수 없습니다.")
 
-    try:
-        history = load_history_from_csv(country, month_labels, csv_path)
-    except (pd.errors.ParserError, UnicodeDecodeError, ValueError) as error:
-        print(f"CSV 자료를 사용할 수 없습니다: {error}")
-        history = None
+    print("마지막 실제 통계 월과 그때까지 연속된 12개월의 자료가 필요합니다.")
+    if allow_skip:
+        print("입력을 생략하려면 마지막 실제 통계 연도에서 Enter를 누르세요.")
 
-    if history is not None:
-        print("CSV에서 직전 12개월의 실제 관광객 수를 불러왔습니다.")
-        return history
+    while True:
+        year_value = input("마지막 실제 통계 연도(예: 2026): ").strip()
+        if not year_value and allow_skip:
+            print(f"{country}: 수동 입력을 생략하여 비교에서 제외합니다.")
+            return None
+        try:
+            latest_year = int(year_value)
+        except ValueError:
+            print("연도를 정수로 입력해 주세요.")
+            continue
+        if not 2 <= latest_year <= 9999:
+            print("연도는 2부터 9999 사이로 입력해 주세요.")
+            continue
 
-    print(missing_reason)
-    print("직전 12개월의 자료가 모두 없어 직접 입력이 필요합니다.")
-    print("각 월의 실제 관광객 수를 오래된 달부터 입력해 주세요.")
+        while True:
+            month_value = input("마지막 실제 통계 월(1~12): ").strip()
+            try:
+                latest_month = int(month_value)
+            except ValueError:
+                print("월을 정수로 입력해 주세요.")
+                continue
+            if not 1 <= latest_month <= 12:
+                print("월은 1부터 12 사이로 입력해 주세요.")
+                continue
+            if (latest_year, latest_month) >= (target_year, target_month):
+                print("마지막 실제 통계 월은 예측 대상 월보다 이전이어야 합니다.")
+                break
+            break
+        if (latest_year, latest_month) < (target_year, target_month):
+            break
+
+    history_labels = get_month_labels_ending(
+        latest_year,
+        latest_month,
+        12,
+    )
+    print(
+        f"{country}: {latest_year}년 {latest_month}월까지 "
+        "연속된 12개월의 실제 관광객 수를 오래된 달부터 입력해 주세요."
+    )
     if allow_skip:
         print("입력을 생략하려면 아무 월에서나 Enter를 누르세요.")
 
     history = []
-    for month_label in month_labels:
+    actual_values = {}
+    for month_label in history_labels:
         count = read_non_negative_count(
             month_label,
             country=country,
@@ -184,8 +298,15 @@ def collect_history(
         if count is None:
             print(f"{country}: 수동 입력이 완료되지 않아 비교에서 제외합니다.")
             return None
-        history.append(count)
-    return history
+        history.append(float(count))
+        actual_values[month_label] = float(count)
+
+    return {
+        "history": history,
+        "last_actual_month": history_labels[-1],
+        "actual_values": actual_values,
+        "source": "사용자 직접 입력",
+    }
 
 
 def build_feature_row(country, year, month, history):
@@ -204,10 +325,10 @@ def build_feature_row(country, year, month, history):
         try:
             count = float(value)
         except (TypeError, ValueError) as error:
-            raise ValueError("관광객 수는 0 이상의 정수여야 합니다.") from error
-        if not math.isfinite(count) or count < 0 or not count.is_integer():
-            raise ValueError("관광객 수는 0 이상의 정수여야 합니다.")
-        counts.append(int(count))
+            raise ValueError("관광객 수는 0 이상의 숫자여야 합니다.") from error
+        if not math.isfinite(count) or count < 0:
+            raise ValueError("관광객 수는 0 이상의 숫자여야 합니다.")
+        counts.append(count)
 
     # history는 오래된 달부터 최근 달 순이며 rolling은 예측월 직전까지만 씁니다.
     feature_values = {
@@ -229,7 +350,109 @@ def predict_tourist_count(model, country, year, month, history):
     """재사용 가능한 입력 구성 및 한 달 관광객 수 예측 함수입니다."""
     model_input = build_feature_row(country, year, month, history)
     prediction = float(model.predict(model_input)[0])
+    if not math.isfinite(prediction):
+        raise ValueError("모델에서 유효한 숫자 예측값을 얻지 못했습니다.")
     return max(0.0, prediction)
+
+
+def shift_month_label(year, month, offset):
+    """연월에서 지정한 개월 수만큼 이동한 YYYY-MM 문자열을 반환합니다."""
+    month_index = year * 12 + month - 1 + offset
+    result_year, zero_based_month = divmod(month_index, 12)
+    if result_year < 1:
+        raise ValueError("계산한 연월이 올바르지 않습니다.")
+    return f"{result_year:04d}-{zero_based_month + 1:02d}"
+
+
+def forecast_to_month(
+    model,
+    country,
+    target_year,
+    target_month,
+    csv_path=None,
+    allow_skip=False,
+):
+    """실제 이력에서 시작해 대상 월까지 매월 순차적으로 예측합니다."""
+    get_previous_month_labels(target_year, target_month)
+    if country not in SUPPORTED_COUNTRIES:
+        raise ValueError("지원하지 않는 국가 및 지역입니다.")
+
+    history_context = collect_history(
+        country,
+        target_year,
+        target_month,
+        csv_path=csv_path,
+        allow_skip=allow_skip,
+    )
+    if history_context is None:
+        return None
+
+    history = history_context["history"]
+    predicted_values = {}
+    latest_actual_year, latest_actual_month = map(
+        int,
+        history_context["last_actual_month"].split("-"),
+    )
+    next_label = shift_month_label(
+        latest_actual_year,
+        latest_actual_month,
+        1,
+    )
+    target_label = f"{target_year:04d}-{target_month:02d}"
+    forecast_steps = 0
+
+    while next_label <= target_label:
+        year, month = map(int, next_label.split("-"))
+        prediction = predict_tourist_count(
+            model,
+            country,
+            year,
+            month,
+            history,
+        )
+        # 중간 예측값은 반올림하지 않고 다음 달의 입력 이력에 그대로 씁니다.
+        predicted_values[next_label] = prediction
+        history = history[1:] + [prediction]
+        forecast_steps += 1
+        next_label = shift_month_label(year, month, 1)
+
+    return {
+        **history_context,
+        "prediction": predicted_values[target_label],
+        "predicted_values": predicted_values,
+        "forecast_steps": forecast_steps,
+        "target_month": target_label,
+    }
+
+
+def get_comparison_value(forecast, month_label):
+    """증감 비교값과 그 값이 실측인지 예측인지 확인합니다."""
+    if month_label in forecast["predicted_values"]:
+        return forecast["predicted_values"][month_label], "예측값"
+    if month_label in forecast["actual_values"]:
+        return forecast["actual_values"][month_label], "실제값"
+    raise ValueError(
+        f"{month_label} 비교에 필요한 실제 또는 예측 자료가 없습니다."
+    )
+
+
+def print_forecast_guidance(forecast, metadata, target_year, target_month):
+    """예측에 사용한 기준 시점과 적용상 주의사항을 안내합니다."""
+    alpha = metadata["최적 하이퍼파라미터"]["alpha"]
+    final_r2 = metadata["최종 평가 성능"]["r2"]
+    print(f"최신 실제 데이터 기준 시점: {forecast['last_actual_month']}")
+    print(f"예측 대상: {target_year}년 {target_month}월")
+    print(f"순차 예측 단계 수: {forecast['forecast_steps']}개월")
+    print(f"사용 모델: {metadata['모델명']}(alpha={alpha:g})")
+    print("예측값은 실제 관광객 수를 보장하지 않습니다.")
+    print("최신 실제 관광객 통계가 발표된 이후에 사용하는 예측입니다.")
+    print("예측 대상 월 및 이후의 실제 관광객 수는 입력 변수에 사용하지 않았습니다.")
+    if forecast["forecast_steps"] > 1:
+        print("예측 기간이 길어질수록 예측 오차가 누적될 수 있습니다.")
+    print(
+        f"최종 평가 R² {final_r2:.4f}는 직전 실제 통계를 활용한 "
+        "1개월 예측 성능이며, 다개월 재귀 예측 성능을 의미하지 않습니다."
+    )
 
 
 def calculate_change(expected_count, comparison_count):
@@ -302,59 +525,59 @@ def read_month():
         return month
 
 
-def run_prediction(model, metadata, csv_path=CLEAN_DATA_FILE):
+def run_prediction(model, metadata, csv_path=None):
     """기능 A: 국적과 예측 월을 입력받아 방한 관광객 수를 예측합니다."""
     country = choose_country()
     year = read_year()
     month = read_month()
-    month_labels = get_previous_month_labels(year, month)
-    history = collect_history(country, month_labels, csv_path)
-    prediction = predict_tourist_count(model, country, year, month, history)
+    forecast = forecast_to_month(
+        model,
+        country,
+        year,
+        month,
+        csv_path=csv_path,
+    )
+    if forecast is None:
+        return
 
-    alpha = metadata["최적 하이퍼파라미터"]["alpha"]
     print("\n예측 결과")
     print(f"선택한 국적: {country}")
-    print(f"예측 대상: {year}년 {month}월")
-    print(f"예상 방한 관광객 수: {round(prediction):,}명")
-    print(f"사용 모델: {metadata['모델명']}(alpha={alpha:g})")
-    print("예측값은 실제 관광객 수를 보장하지 않습니다.")
-    print("직전 월의 실제 관광객 통계가 발표된 이후 사용하는 예측입니다.")
+    print(f"예상 방한 관광객 수: {round(forecast['prediction']):,}명")
+    print(f"실제 데이터 출처: {forecast['source']}")
+    print_forecast_guidance(forecast, metadata, year, month)
 
 
-def compare_country_demand(model, year, month, csv_path=CLEAN_DATA_FILE):
+def compare_country_demand(model, year, month, csv_path=None):
     """같은 예측 월에 대한 10개 국가의 예상 관광객 수를 비교합니다."""
-    month_labels = get_previous_month_labels(year, month)
     predictions = []
     excluded = []
 
     for country in SUPPORTED_COUNTRIES:
         print(f"\n{country} 자료를 확인합니다.")
-        history = collect_history(
-            country,
-            month_labels,
-            csv_path=csv_path,
-            allow_skip=True,
-        )
-        if history is None:
-            csv_path_exists = Path(csv_path).is_file()
-            if csv_path_exists:
-                reason = "CSV 자료 부족, 수동 입력 미완료"
-            else:
-                reason = "CSV 파일 없음, 수동 입력 미완료"
-            excluded.append({"국적": country, "제외 사유": reason})
-            continue
-
-        prediction = predict_tourist_count(
+        forecast = forecast_to_month(
             model,
             country,
             year,
             month,
-            history,
+            csv_path=csv_path,
+            allow_skip=True,
         )
+        if forecast is None:
+            source_path = find_actual_data_file(csv_path)
+            if source_path is not None:
+                reason = "연속 12개월 자료 부족, 수동 입력 생략"
+            else:
+                reason = "CSV 파일 없음, 수동 입력 생략"
+            excluded.append({"국적": country, "제외 사유": reason})
+            continue
+
         predictions.append(
             {
                 "국적": country,
-                "예상 관광객 수": prediction,
+                "예상 관광객 수": forecast["prediction"],
+                "최신 실제 월": forecast["last_actual_month"],
+                "예측 단계 수": forecast["forecast_steps"],
+                "데이터 출처": forecast["source"],
             }
         )
 
@@ -362,7 +585,7 @@ def compare_country_demand(model, year, month, csv_path=CLEAN_DATA_FILE):
     return predictions, excluded
 
 
-def run_country_comparison(model, csv_path=CLEAN_DATA_FILE):
+def run_country_comparison(model, metadata, csv_path=None):
     """기능 B: 같은 연월의 국가별 관광 수요 예측을 출력합니다."""
     year = read_year()
     month = read_month()
@@ -383,7 +606,9 @@ def run_country_comparison(model, csv_path=CLEAN_DATA_FILE):
         for rank, result in enumerate(predictions, start=1):
             print(
                 f"{rank:>2}. {result['국적']}: "
-                f"{displayed_predictions[rank - 1]:,}명"
+                f"{displayed_predictions[rank - 1]:,}명 "
+                f"(실제 기준 {result['최신 실제 월']}, "
+                f"{result['예측 단계 수']}개월 예측)"
             )
         print(f"\n비교 대상 예상 관광객 수 합계: {total_prediction:,}명")
         print(f"가장 많을 것으로 예상되는 국가: {predictions[0]['국적']}")
@@ -395,38 +620,51 @@ def run_country_comparison(model, csv_path=CLEAN_DATA_FILE):
         for result in excluded:
             print(f"- {result['국적']}: {result['제외 사유']}")
 
+    alpha = metadata["최적 하이퍼파라미터"]["alpha"]
+    print(f"\n사용 모델: {metadata['모델명']}(alpha={alpha:g})")
+    if predictions and any(result["예측 단계 수"] > 1 for result in predictions):
+        print("예측 기간이 길어질수록 예측 오차가 누적될 수 있습니다.")
+    print("예측 대상 월 및 이후의 실제 관광객 수는 입력 변수에 사용하지 않았습니다.")
+    final_r2 = metadata["최종 평가 성능"]["r2"]
+    print(
+        f"최종 평가 R² {final_r2:.4f}는 직전 실제 통계를 활용한 "
+        "1개월 예측 성능이며, 다개월 재귀 예측 성능을 의미하지 않습니다."
+    )
     print("예측 결과가 실제 관광객 수를 보장하지 않습니다.")
-    print("직전 월의 실제 관광객 통계가 발표된 이후 사용하는 예측입니다.")
 
 
-def run_change_prediction(model, metadata, csv_path=CLEAN_DATA_FILE):
+def run_change_prediction(model, metadata, csv_path=None):
     """기능 C: 전월 및 전년 동월 대비 예상 관광객 수 증감을 안내합니다."""
     country = choose_country()
     year = read_year()
     month = read_month()
-    month_labels = get_previous_month_labels(year, month)
-    history = collect_history(country, month_labels, csv_path)
-
-    raw_prediction = predict_tourist_count(
+    forecast = forecast_to_month(
         model,
         country,
         year,
         month,
-        history,
+        csv_path=csv_path,
     )
-    expected_count = round(raw_prediction)
-    previous_month_count = history[-1]
-    previous_year_month_count = history[0]
+    if forecast is None:
+        return
 
-    month_change = calculate_change(expected_count, previous_month_count)
-    year_change = calculate_change(expected_count, previous_year_month_count)
+    raw_prediction = forecast["prediction"]
+    previous_month_label = shift_month_label(year, month, -1)
+    previous_year_label = shift_month_label(year, month, -12)
+    previous_month_count, previous_month_source = get_comparison_value(
+        forecast,
+        previous_month_label,
+    )
+    previous_year_month_count, previous_year_source = get_comparison_value(
+        forecast,
+        previous_year_label,
+    )
+
+    month_change = calculate_change(raw_prediction, previous_month_count)
+    year_change = calculate_change(raw_prediction, previous_year_month_count)
 
     def format_change(change):
-        if change > 0:
-            return f"+{change:,}명"
-        if change < 0:
-            return f"{change:,}명"
-        return "0명"
+        return f"{round(change):+,}명"
 
     def format_rate(rate):
         if rate is None:
@@ -435,13 +673,17 @@ def run_change_prediction(model, metadata, csv_path=CLEAN_DATA_FILE):
             return f"+{rate:.2f}%"
         return f"{rate:.2f}%"
 
-    alpha = metadata["최적 하이퍼파라미터"]["alpha"]
     print("\n관광객 수 증감 예측 결과")
     print(f"선택한 국적: {country}")
-    print(f"예측 대상: {year}년 {month}월")
-    print(f"예상 관광객 수: {expected_count:,}명")
-    print(f"전월 실제 관광객 수: {previous_month_count:,}명")
-    print(f"전년도 동월 실제 관광객 수: {previous_year_month_count:,}명")
+    print(f"예상 관광객 수: {round(raw_prediction):,}명")
+    print(
+        f"전월 기준 관광객 수 ({previous_month_label} "
+        f"{previous_month_source}): {round(previous_month_count):,}명"
+    )
+    print(
+        f"전년도 동월 기준 관광객 수 ({previous_year_label} "
+        f"{previous_year_source}): {round(previous_year_month_count):,}명"
+    )
     print(
         "전월 대비 예상 증감 인원: "
         f"{format_change(month_change['change'])} ({month_change['direction']})"
@@ -452,9 +694,7 @@ def run_change_prediction(model, metadata, csv_path=CLEAN_DATA_FILE):
     )
     print(f"전월 대비 예상 증감률: {format_rate(month_change['rate'])}")
     print(f"전년 동월 대비 예상 증감률: {format_rate(year_change['rate'])}")
-    print(f"사용 모델: {metadata['모델명']}(alpha={alpha:g})")
-    print("예측 결과가 실제 관광객 수를 보장하지 않습니다.")
-    print("직전 월의 실제 관광객 통계가 발표된 이후 사용하는 예측입니다.")
+    print_forecast_guidance(forecast, metadata, year, month)
 
 
 def main():
@@ -478,7 +718,7 @@ def main():
         if choice == "1":
             run_prediction(model, metadata)
         elif choice == "2":
-            run_country_comparison(model)
+            run_country_comparison(model, metadata)
         elif choice == "3":
             run_change_prediction(model, metadata)
         elif choice == "4":
