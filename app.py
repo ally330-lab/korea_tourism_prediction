@@ -232,6 +232,27 @@ def predict_tourist_count(model, country, year, month, history):
     return max(0.0, prediction)
 
 
+def calculate_change(expected_count, comparison_count):
+    """예상 인원 변화, 증감률, 방향을 계산합니다."""
+    change = expected_count - comparison_count
+    rate = None
+    if comparison_count != 0:
+        rate = change / comparison_count * 100
+
+    if change > 0:
+        direction = "증가"
+    elif change < 0:
+        direction = "감소"
+    else:
+        direction = "변화 없음"
+
+    return {
+        "change": change,
+        "rate": rate,
+        "direction": direction,
+    }
+
+
 def choose_country():
     """번호 입력을 검증하고 선택한 국가 및 지역을 반환합니다."""
     print("\n지원 국가 및 지역:")
@@ -354,15 +375,17 @@ def run_country_comparison(model, csv_path=CLEAN_DATA_FILE):
 
     print(f"\n{year}년 {month}월 국가별 예상 관광객 수")
     if predictions:
-        total_prediction = sum(
-            result["예상 관광객 수"] for result in predictions
-        )
+        # 개별 국가와 합계에 같은 반올림값을 사용해 숫자가 일치하게 합니다.
+        displayed_predictions = [
+            round(result["예상 관광객 수"]) for result in predictions
+        ]
+        total_prediction = sum(displayed_predictions)
         for rank, result in enumerate(predictions, start=1):
             print(
                 f"{rank:>2}. {result['국적']}: "
-                f"{round(result['예상 관광객 수']):,}명"
+                f"{displayed_predictions[rank - 1]:,}명"
             )
-        print(f"\n비교 대상 예상 관광객 수 합계: {round(total_prediction):,}명")
+        print(f"\n비교 대상 예상 관광객 수 합계: {total_prediction:,}명")
         print(f"가장 많을 것으로 예상되는 국가: {predictions[0]['국적']}")
     else:
         print("예측에 필요한 과거 자료가 없어 비교할 국가가 없습니다.")
@@ -372,6 +395,64 @@ def run_country_comparison(model, csv_path=CLEAN_DATA_FILE):
         for result in excluded:
             print(f"- {result['국적']}: {result['제외 사유']}")
 
+    print("예측 결과가 실제 관광객 수를 보장하지 않습니다.")
+    print("직전 월의 실제 관광객 통계가 발표된 이후 사용하는 예측입니다.")
+
+
+def run_change_prediction(model, metadata, csv_path=CLEAN_DATA_FILE):
+    """기능 C: 전월 및 전년 동월 대비 예상 관광객 수 증감을 안내합니다."""
+    country = choose_country()
+    year = read_year()
+    month = read_month()
+    month_labels = get_previous_month_labels(year, month)
+    history = collect_history(country, month_labels, csv_path)
+
+    raw_prediction = predict_tourist_count(
+        model,
+        country,
+        year,
+        month,
+        history,
+    )
+    expected_count = round(raw_prediction)
+    previous_month_count = history[-1]
+    previous_year_month_count = history[0]
+
+    month_change = calculate_change(expected_count, previous_month_count)
+    year_change = calculate_change(expected_count, previous_year_month_count)
+
+    def format_change(change):
+        if change > 0:
+            return f"+{change:,}명"
+        if change < 0:
+            return f"{change:,}명"
+        return "0명"
+
+    def format_rate(rate):
+        if rate is None:
+            return "계산 불가 (비교 기준 0명)"
+        if rate > 0:
+            return f"+{rate:.2f}%"
+        return f"{rate:.2f}%"
+
+    alpha = metadata["최적 하이퍼파라미터"]["alpha"]
+    print("\n관광객 수 증감 예측 결과")
+    print(f"선택한 국적: {country}")
+    print(f"예측 대상: {year}년 {month}월")
+    print(f"예상 관광객 수: {expected_count:,}명")
+    print(f"전월 실제 관광객 수: {previous_month_count:,}명")
+    print(f"전년도 동월 실제 관광객 수: {previous_year_month_count:,}명")
+    print(
+        "전월 대비 예상 증감 인원: "
+        f"{format_change(month_change['change'])} ({month_change['direction']})"
+    )
+    print(
+        "전년 동월 대비 예상 증감 인원: "
+        f"{format_change(year_change['change'])} ({year_change['direction']})"
+    )
+    print(f"전월 대비 예상 증감률: {format_rate(month_change['rate'])}")
+    print(f"전년 동월 대비 예상 증감률: {format_rate(year_change['rate'])}")
+    print(f"사용 모델: {metadata['모델명']}(alpha={alpha:g})")
     print("예측 결과가 실제 관광객 수를 보장하지 않습니다.")
     print("직전 월의 실제 관광객 통계가 발표된 이후 사용하는 예측입니다.")
 
@@ -390,7 +471,8 @@ def main():
         print("\n국적별 방한 외국인 관광객 수 예측 프로그램")
         print("1. 국적별 방한 관광객 수 예측")
         print("2. 국가별 관광 수요 비교")
-        print("3. 프로그램 종료")
+        print("3. 관광객 수 증감률 예측")
+        print("4. 프로그램 종료")
         choice = input("메뉴를 선택하세요: ").strip()
 
         if choice == "1":
@@ -398,10 +480,12 @@ def main():
         elif choice == "2":
             run_country_comparison(model)
         elif choice == "3":
+            run_change_prediction(model, metadata)
+        elif choice == "4":
             print("프로그램을 종료합니다.")
             return
         else:
-            print("메뉴 번호 1, 2 또는 3을 입력해 주세요.")
+            print("메뉴 번호 1, 2, 3 또는 4를 입력해 주세요.")
 
 
 if __name__ == "__main__":
